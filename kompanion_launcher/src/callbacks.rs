@@ -7,6 +7,7 @@ const SERVICE_NAME: &str = "com.notmarek.kompanion.launcher";
 pub struct LauncherState {
     pub app_pid: i32,
     pub should_exit: bool,
+    pub book_path: Option<String>,
 }
 
 impl Default for LauncherState {
@@ -14,6 +15,7 @@ impl Default for LauncherState {
         Self {
             app_pid: -1,
             should_exit: false,
+            book_path: None,
         }
     }
 }
@@ -21,6 +23,7 @@ impl Default for LauncherState {
 pub static STATE: Mutex<LauncherState> = Mutex::new(LauncherState {
     app_pid: -1,
     should_exit: false,
+    book_path: None,
 });
 
 pub fn stub_reply(

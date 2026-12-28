@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 const CCAT_HOST: &str = "127.0.0.1";
 const CCAT_PORT: u16 = 9101;
 const SESSION_TOKEN_PATH: &str = "/tmp/session_token";
+const HTTP_TIMEOUT_SECS: u64 = 5;
 
 /// Maximum number of POST attempts (initial + retries).
 const MAX_ATTEMPTS: u32 = 4;
@@ -38,8 +39,15 @@ fn ccat_port() -> u16 {
         .unwrap_or(CCAT_PORT)
 }
 
+fn session_token_path() -> String {
+    std::env::var("KOMPANION_SESSION_TOKEN_PATH")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| SESSION_TOKEN_PATH.to_string())
+}
+
 fn read_session_token() -> Option<String> {
-    let token = std::fs::read_to_string(SESSION_TOKEN_PATH).ok()?;
+    let token = std::fs::read_to_string(session_token_path()).ok()?;
     let token = token.trim().to_string();
     log::info!("TOKEN: {:?}", token);
     if token.is_empty() {
@@ -54,7 +62,9 @@ fn read_session_token() -> Option<String> {
 /// response (Ok) even when the status is an error code.
 fn http_post(uri: &str, body: &str) -> Result<(u16, String), String> {
     let url = format!("http://{CCAT_HOST}:{}{uri}", ccat_port());
-    let mut request = minreq::post(&url).with_header("Content-Type", "application/json");
+    let mut request = minreq::post(&url)
+        .with_timeout(HTTP_TIMEOUT_SECS)
+        .with_header("Content-Type", "application/json");
     if let Some(token) = read_session_token() {
         request = request.with_header("AuthToken", &token);
     }
@@ -153,6 +163,90 @@ pub fn update_thumbnail(uuid: &str, thumbnail_path: &str) -> i32 {
         }]
     });
     post_with_retries("/change", &body.to_string())
+}
+
+/// Look up the non-archived CCat entry UUID for an exact filesystem `location`.
+pub fn query_uuid_by_location(location: &str) -> Option<String> {
+    let body = json!({
+        "filter": { "Equals": { "path": "location", "value": location } },
+        "resultType": "fast",
+        "noCount": true
+    })
+    .to_string();
+
+    for attempt in 0..MAX_ATTEMPTS {
+        match http_post("/query", &body) {
+            Ok((status, text)) => {
+                if (200..300).contains(&status) {
+                    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+                        log::warn!("ccat POST /query returned unreadable JSON");
+                        return None;
+                    };
+                    if let Some(values) = parsed.get("values").and_then(|v| v.as_array()) {
+                        for entry in values {
+                            let archived = entry
+                                .get("isArchived")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if !archived {
+                                if let Some(uuid) = entry.get("uuid").and_then(|v| v.as_str()) {
+                                    if !uuid.is_empty() {
+                                        return Some(uuid.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return None;
+                }
+                let snippet: String = text.chars().take(200).collect();
+                log::warn!(
+                    "ccat POST /query attempt {} failed (status {status}): {snippet}",
+                    attempt + 1
+                );
+                if status == 503 && (attempt as usize) < BUSY_BACKOFF_US.len() {
+                    std::thread::sleep(Duration::from_micros(
+                        BUSY_BACKOFF_US[attempt as usize],
+                    ));
+                    continue;
+                }
+            }
+            Err(e) => {
+                log::warn!("ccat POST /query attempt {} error: {e}", attempt + 1);
+            }
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(RETRY_SLEEP);
+        }
+    }
+    None
+}
+
+/// Update a library item's reading progress in CCat.
+///
+/// Clears the `"NEW"` badge (`displayTags: []`) so the Kindle library shows the
+/// percentage instead of "NEW", updates `percentFinished` (0..=100) and
+/// `lastAccess`, and sets `readState: 2` when the book is finished.
+pub fn update_reading_progress(
+    uuid: &str,
+    percent_finished: f64,
+    last_access: u64,
+    finished: bool,
+) -> i32 {
+    let mut update = serde_json::Map::new();
+    update.insert("uuid".to_string(), Value::String(uuid.to_string()));
+    update.insert("percentFinished".to_string(), json!(percent_finished));
+    update.insert("lastAccess".to_string(), json!(last_access));
+    update.insert("displayTags".to_string(), json!([]));
+    if finished {
+        update.insert("readState".to_string(), json!(2));
+    }
+
+    let body = json!({
+        "type": "ChangeRequest",
+        "commands": [{ "update": update }]
+    });
+    post_change(&body)
 }
 
 #[cfg(test)]
@@ -307,5 +401,143 @@ mod tests {
             body["commands"][0]["updateDeletedArchivedItem"]["deletedUuid"].as_str(),
             Some("u1")
         );
+    }
+
+    /// Capture the raw HTTP request (headers + body) for a single connection and
+    /// reply with `response_body`.
+    fn capture_one_request(
+        response_body: &'static str,
+    ) -> (std::thread::JoinHandle<String>, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                match conn.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(he) = header_end {
+                            if buf.len() >= he + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            let _ = conn.write_all(reply.as_bytes());
+            let _ = conn.flush();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        (handle, port)
+    }
+
+    #[test]
+    fn test_query_uuid_by_location_skips_archived_and_sends_authtoken() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let token_file = std::env::temp_dir().join("kompanion_ccat_query_token.txt");
+        std::fs::write(&token_file, "secret-session-token\n").unwrap();
+
+        let (handle, port) = capture_one_request(
+            r#"{"values":[{"uuid":"old-archived","isArchived":true},{"uuid":"live-uuid-123","isArchived":false}]}"#,
+        );
+        std::env::set_var("KOMPANION_CCAT_PORT", port.to_string());
+        std::env::set_var("KOMPANION_SESSION_TOKEN_PATH", &token_file);
+
+        let uuid = query_uuid_by_location("/mnt/us/documents/book.epub");
+
+        std::env::remove_var("KOMPANION_CCAT_PORT");
+        std::env::remove_var("KOMPANION_SESSION_TOKEN_PATH");
+        let _ = std::fs::remove_file(&token_file);
+
+        assert_eq!(uuid.as_deref(), Some("live-uuid-123"));
+        let raw = handle.join().unwrap();
+        assert!(raw.starts_with("POST /query HTTP/1.1\r\n"), "raw: {raw}");
+        assert!(
+            raw.contains("\r\nAuthToken: secret-session-token\r\n"),
+            "AuthToken header must preserve exact capitalization: {raw}"
+        );
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["filter"]["Equals"]["path"], "location");
+        assert_eq!(
+            parsed["filter"]["Equals"]["value"],
+            "/mnt/us/documents/book.epub"
+        );
+        assert_eq!(parsed["resultType"], "fast");
+        assert_eq!(parsed["noCount"], true);
+    }
+
+    #[test]
+    fn test_update_reading_progress_in_progress_omits_read_state() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let (handle, port) =
+            capture_one_request(r#"{"ok":true,"changes":1,"type":"ChangeResponse"}"#);
+        std::env::set_var("KOMPANION_CCAT_PORT", port.to_string());
+
+        let rc = update_reading_progress("uuid-abc", 42.37, 1_700_000_000, false);
+
+        std::env::remove_var("KOMPANION_CCAT_PORT");
+
+        assert_eq!(rc, 0);
+        let raw = handle.join().unwrap();
+        assert!(raw.starts_with("POST /change HTTP/1.1\r\n"), "raw: {raw}");
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["type"], "ChangeRequest");
+        assert_eq!(parsed["contentSource"], "OnDevice");
+        let update = &parsed["commands"][0]["update"];
+        assert_eq!(update["uuid"], "uuid-abc");
+        assert_eq!(update["percentFinished"], 42.37);
+        assert_eq!(update["lastAccess"], 1_700_000_000);
+        assert_eq!(update["displayTags"], json!([]));
+        assert!(update.get("readState").is_none());
+    }
+
+    #[test]
+    fn test_update_reading_progress_finished_sets_read_state_2() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let (handle, port) =
+            capture_one_request(r#"{"ok":true,"changes":1,"type":"ChangeResponse"}"#);
+        std::env::set_var("KOMPANION_CCAT_PORT", port.to_string());
+
+        let rc = update_reading_progress("uuid-done", 100.0, 1_700_000_123, true);
+
+        std::env::remove_var("KOMPANION_CCAT_PORT");
+
+        assert_eq!(rc, 0);
+        let raw = handle.join().unwrap();
+        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let update = &parsed["commands"][0]["update"];
+        assert_eq!(update["uuid"], "uuid-done");
+        assert_eq!(update["percentFinished"], 100.0);
+        assert_eq!(update["lastAccess"], 1_700_000_123);
+        assert_eq!(update["displayTags"], json!([]));
+        assert_eq!(update["readState"], 2);
     }
 }

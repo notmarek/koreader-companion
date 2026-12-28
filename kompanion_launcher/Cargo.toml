@@ -13,3 +13,6 @@ libc = "0.2"
 filetime = "0.2"
 url = { workspace = true }
 percent-encoding = "2"
+
+[dev-dependencies]
+serde_json = { workspace = true }

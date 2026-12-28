@@ -3,6 +3,7 @@ use std::os::raw::{c_char, c_void};
 use kompanion_sys::lipc::{get_lipc_manager, LIPCcode, LIPC};
 
 use crate::callbacks::{self, STATE};
+use crate::progress;
 
 const SERVICE_NAME: &str = "com.notmarek.kompanion.launcher";
 const LOG_FILE_PATH: &str = "/mnt/us/kompanion-launcher.log";
@@ -53,6 +54,13 @@ extern "C" fn pause_ccb(
     stub_callback(lipc, property, value, data)
 }
 
+fn sync_active_book_progress() {
+    let book_path = STATE.lock().unwrap().book_path.take();
+    if let Some(path) = book_path {
+        progress::sync_book_progress(&path);
+    }
+}
+
 extern "C" fn unload_ccb(
     lipc: *mut LIPC,
     property: *const c_char,
@@ -72,6 +80,8 @@ extern "C" fn unload_ccb(
                 .output();
         }
     }
+
+    sync_active_book_progress();
 
     let result = stub_callback(lipc, property, value, data);
     STATE.lock().unwrap().should_exit = true;
@@ -111,7 +121,9 @@ extern "C" fn go_ccb(
 
     match callbacks::spawn_app(&command) {
         Ok(pid) => {
-            STATE.lock().unwrap().app_pid = pid;
+            let mut state = STATE.lock().unwrap();
+            state.app_pid = pid;
+            state.book_path = Some(decoded_path);
         }
         Err(e) => {
             log::error!("Failed to spawn app: {}", e);
@@ -183,8 +195,12 @@ pub fn run_main() -> i32 {
             log::info!("Child spawned, waiting to quit");
             let _ = wait_for_child(app_pid);
 
-            let mut state = STATE.lock().unwrap();
-            state.app_pid = -1;
+            {
+                let mut state = STATE.lock().unwrap();
+                state.app_pid = -1;
+            }
+
+            sync_active_book_progress();
 
             log::info!("Exiting");
             mgr.set_string_property(lipc, "com.lab126.appmgrd", "stop", SERVICE_NAME);
