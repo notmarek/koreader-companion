@@ -586,6 +586,7 @@ dependencies = [
  "libc",
  "log",
  "percent-encoding",
+ "serde_json",
  "simplelog",
  "url",
 ]
